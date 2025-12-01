@@ -10,7 +10,9 @@ import logging
 from prodsys.models.port_data import StoreData
 from prodsys.models.resource_data import ResourceData
 from prodsys.models import port_data
-
+from prodsys.simulation.process_handlers.disassembly_process_handler import DisassemblyProcessHandler
+from prodsys.simulation.request import Request
+from prodsys.simulation.entities.entity import Entity
 
 from prodsys.simulation import (
     sim,
@@ -235,6 +237,20 @@ class Controller:
         self.resource.update_full()
         if not self.state_changed.triggered:
             self.state_changed.succeed()
+            
+    def mark_finished_process_no_sink_transport(self, process_request: Request, entity: Entity) -> None:
+        """
+        Mark the process as finished, but no transport to sink required.
+
+        Args:
+            process_request (Request): The request that is being processed.
+        """
+        
+        self.num_running_processes -= process_request.capacity_required
+        self.resource.update_full()
+        entity.no_transport_to_sink = True
+        if not self.state_changed.triggered:
+            self.state_changed.succeed()
 
 
 def get_requets_handler(
@@ -250,6 +266,12 @@ def get_requets_handler(
         Union[ProductionProcessHandler, TransportProcessHandler]: The process handler for the given process.
     """
     if (
+        request.request_type == request_module.RequestType.PRODUCTION
+        and hasattr(request.process, "data")
+        and getattr(request.process.data, "product_disassembly_dict", None) 
+    ):
+        return DisassemblyProcessHandler(request.requesting_item.env) 
+    elif (
         request.request_type == request_module.RequestType.PRODUCTION
         or request.request_type == request_module.RequestType.REWORK
     ):
@@ -303,13 +325,8 @@ def SPT_control_policy(requests: List[request_module.Request]) -> None:
     requests.sort(key=lambda x: x.process.get_expected_process_time())
 
 
-def get_location(locatable: Locatable, mode: Literal["origin", "target"]):
-    if not isinstance(locatable.data, (ResourceData, StoreData)):
-        return locatable.get_location()
-    if mode == "target":
-        return locatable.get_location(interaction="input")
-    else:
-        return locatable.get_location(interaction="output")
+def get_location(locatable: Locatable) -> List[float]:
+    return locatable.get_location()
 
 
 def SPT_transport_control_policy(
@@ -321,10 +338,20 @@ def SPT_transport_control_policy(
     Args:
         requests (List[request.Request]): The list of requests.
     """
-    requests.sort(
-        key=lambda x: x.process.get_expected_process_time(
-            get_location(x.origin, "origin"), get_location(x.target, "target")
+    # for request in requests:
+    #     if request.origin_queue is None or request.target_queue is None:
+    #         raise ValueError(f"Origin queue or target queue is None for request {request.completed}")
+
+    def get_expected_time(request: request_module.Request) -> float:
+        if request.request_type == request_module.RequestType.RESOURCE_DEPENDENCY:
+            #  TODO: calculate time based on dependency process time
+            return 0.1
+        
+        return request.process.get_expected_process_time(
+            get_location(request.origin_queue), get_location(request.target_queue)
         )
+    requests.sort(
+        key=get_expected_time
     )
 
 
@@ -340,9 +367,9 @@ def nearest_origin_and_longest_target_queues_transport_control_policy(
     requests.sort(
         key=lambda x: (
             x.process.get_expected_process_time(
-                get_location(x.resource), get_location(x.origin, mode="origin")
+                get_location(x.resource), get_location(x.origin_queue)
             ),
-            -x.target.get_output_queue_length(),
+            -x.target_queue.free_space(),
         )
     )
 
@@ -360,9 +387,9 @@ def nearest_origin_and_shortest_target_input_queues_transport_control_policy(
     requests.sort(
         key=lambda x: (
             x.process.get_expected_process_time(
-                get_location(x.resource), get_location(x.origin, mode="origin")
+                get_location(x.resource), get_location(x.origin_queue)
             ),
-            x.target.get_input_queue_length(),
+            x.target_queue.free_space(),
         )
     )
 
@@ -396,7 +423,7 @@ def scheduled_control_policy(
     non_scheduled_products = []
     request_sequence_indices = {}
     for request_instance in requests:
-        product_id = request_instance.product.product_data.ID
+        product_id = request_instance.entity.data.ID
         if product_id not in product_sequence_indices:
             non_scheduled_products.append(request_instance)
             continue
@@ -406,7 +433,7 @@ def scheduled_control_policy(
     if non_scheduled_products:
         request_list_copy = requests[::]
         fallback_policy(request_list_copy)
-        if request_list_copy[0].product.product_data.ID not in product_sequence_indices:
+        if request_list_copy[0].entity.data.ID not in product_sequence_indices:
             fallback_policy(requests)
             return
 
