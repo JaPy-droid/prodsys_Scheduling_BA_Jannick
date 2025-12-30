@@ -11,6 +11,7 @@ from prodsys.models.dependency_data import DependencyType
 from prodsys.simulation.dependency import DependedEntity, Dependency
 from prodsys.simulation.process import DependencyProcess, ProcessModelProcess
 from prodsys.simulation.process_matcher import ProcessMatcher
+from prodsys.simulation.entities.entity import EntityType
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +19,7 @@ logger = logging.getLogger(__name__)
 from prodsys.simulation import resources
 from prodsys.simulation.entities import primitive
 from prodsys.simulation import request
+from prodsys.models.processes_data import ProcessTypeEnum
 
 
 if TYPE_CHECKING:
@@ -191,7 +193,7 @@ class RequestHandler:
         elif hasattr(entity, "process_model"):
             request_type = request.RequestType.PRODUCTION
         else:
-            request_type = request.RequestType.PRIMITIVE_DEPENDENCY
+            request_type = request.RequestType.ENTITY_DEPENDENCY
 
         request_completion_event = simpy.Event(entity.env)
         request_info = RequestInfo(
@@ -224,7 +226,7 @@ class RequestHandler:
             possible_resources_and_processes (List[Tuple[resources.Resource, process.PROCESS_UNION]]):
                 List of possible transport resources and processes.
         """
-        origin = item.current_locatable
+        origin = item._current_locatable
         request_info_key = get_transport_request_info_key(
             item,
             origin,
@@ -267,6 +269,8 @@ class RequestHandler:
         requesting_item: Union[product.Product, resources.Resource],
         dependency: Dependency,
         dependency_release_event: Optional[simpy.Event] = None,
+        parent_origin_queue: Optional[Locatable] = None,
+        parent_target_queue: Optional[Locatable] = None,
     ) -> RequestInfo:
         """
         Adds a new dependency request to the pending requests.
@@ -275,8 +279,8 @@ class RequestHandler:
             requesting_item (Union[product.Product, resources.Resource]): The item making the request.
             dependency (DependedEntity): The dependency to be fulfilled.
         """
-        if dependency.data.dependency_type == DependencyType.PRIMITIVE:
-            request_type = request.RequestType.PRIMITIVE_DEPENDENCY
+        if dependency.data.dependency_type == DependencyType.TOOL or dependency.data.dependency_type == DependencyType.ASSEMBLY:
+            request_type = request.RequestType.ENTITY_DEPENDENCY
             resource_mappings = {}
             requiring_dependency = requesting_item
         elif dependency.data.dependency_type == DependencyType.RESOURCE:
@@ -317,10 +321,12 @@ class RequestHandler:
             dependency=dependency,
             dependency_release_event=dependency_release_event,
             origin=None,
-            target=None,
+            target=parent_origin_queue,  # Store parent origin_queue as target for dependency routing (where to transport dependency to)
         )
+        # Store parent_target_queue separately so we can access it later
+        request_info.parent_target_queue = parent_target_queue
         self.request_infos[request_info_key] = request_info
-        if dependency.data.dependency_type == DependencyType.PRIMITIVE:
+        if dependency.data.dependency_type == DependencyType.TOOL or dependency.data.dependency_type == DependencyType.ASSEMBLY:
             self.pending_primitive_requests.append(request_info_key)
         else:
             self.pending_resource_requests.append(request_info_key)
@@ -374,6 +380,28 @@ class RequestHandler:
             )
         request_info.request_state = "completed"
 
+                # If this was a lot request, clean up RequestInfo objects for all individual requests
+        # that were combined into the lot. These were never cleaned up when the lot was formed.
+        if completed_request.entity.type == EntityType.LOT:
+            lot = completed_request.entity
+            # The lot stores all_completed_events from the individual requests
+            # We need to clean up their RequestInfo objects from routed_requests
+            for completed_event in lot.all_completed_events:
+                # Skip the lot's own completed event (already cleaned up above)
+                if completed_event is completed_request.completed:
+                    continue
+                # Remove RequestInfo for this individual request
+                individual_request_info = self.routed_requests.pop(id(completed_event), None)
+                if individual_request_info:
+                    logger.debug(f"{completed_request.resource.env.now}: Cleaning up RequestInfo for individual request {id(completed_event)} from lot {lot.data.ID}")
+                    individual_request_info.request_state = "completed"
+
+                else:
+                    raise ValueError(f"Request info not found for completed event {completed_event} from lot {lot.data.ID}")
+                # If not found, it might have been cleaned up already or never existed
+                # (e.g., if the request was never routed, or was already cleaned up)
+
+
     def create_resource_request(
         self,
         request_info: RequestInfo,
@@ -392,6 +420,12 @@ class RequestHandler:
             request.Request: The created request.
         """
         dependencies = resource.dependencies + process.dependencies
+        if not hasattr(process.data, "type"):
+            raise ValueError(f"Process {process.data.ID} has no type")
+        if process.data.type == ProcessTypeEnum.ProcessModels:
+            # also consider dependencies of contained processes with lots!
+            for contained_process in process.contained_processes:
+                dependencies.extend(contained_process.dependencies)
         request_instance = request.Request(
             requesting_item=request_info.item,
             entity=request_info.item,
@@ -429,10 +463,15 @@ class RequestHandler:
             requests = []
             for free_resource_index, free_resource_id in free_resources_set:
                 if free_resource_id in possible_resources_and_processes:
+                    free_resource = free_resources[free_resource_index]
+                    # For process dependencies, skip resources that are already bound to another entity
+                    # This ensures that resources with ResourceDependency are not used for ProcessDependency
+                    if (request_info.request_type == request.RequestType.PROCESS_DEPENDENCY 
+                        and hasattr(free_resource, 'bound') and free_resource.bound):
+                        continue
                     for process_instance in possible_resources_and_processes[
                         free_resource_id
                     ]:
-                        free_resource = free_resources[free_resource_index]
                         new_request = self.create_resource_request(
                             request_info,
                             free_resource,
@@ -461,7 +500,7 @@ class RequestHandler:
         Returns:
             request.Request: The created request.
         """
-        return request.Request(
+        dependency_request = request.Request(
             requesting_item=request_info.item,
             entity=primitive,
             process=DependencyProcess(),
@@ -469,7 +508,10 @@ class RequestHandler:
             completed=request_info.request_completion_event,
             resolved_dependency=request_info.dependency,
             dependency_release_event=request_info.dependency_release_event,
+            origin_queue=request_info.target,  # Use target (parent origin_queue) as origin_queue for dependency request
+            target_queue=getattr(request_info, 'parent_target_queue', None),  # Store parent target_queue for when dependency is released
         )
+        return dependency_request
 
     def get_next_primitive_request_to_route(
         self, free_primitives: dict[str, list[primitive.Primitive]]
@@ -489,10 +531,22 @@ class RequestHandler:
             request_info_key = self.pending_primitive_requests[request_info_index]
             request_info = self.request_infos[request_info_key]
             possible_primitives = free_primitives.get(
-                request_info.dependency.required_primitive.data.type, []
+                request_info.dependency.required_entity.data.type, []
             )
             possible_primitive_requests = []
             for possible_primitive in possible_primitives:
+                # Check if primitive is available (not bound to another entity)
+                if possible_primitive.bound:
+                    continue
+                # Check if primitive is in a queue and available for routing
+                # Only route if primitive is in its storage or current locatable queue
+                if possible_primitive._current_locatable is None:
+                    continue
+                # Verify the primitive is actually in the queue at its current location
+                if hasattr(possible_primitive._current_locatable, 'items'):
+                    if possible_primitive.data.ID not in possible_primitive._current_locatable.items:
+                        # Primitive is not in the queue at its current location - skip it
+                        continue
                 new_request = self.create_primitive_request(
                     request_info,
                     possible_primitive,
