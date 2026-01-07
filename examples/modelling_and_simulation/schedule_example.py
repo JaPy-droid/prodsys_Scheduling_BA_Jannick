@@ -15,7 +15,7 @@ Note: This example uses OrderSource with orders that match the schedule. The sch
 
 from prodsys.models import production_system_data
 from prodsys.simulation import runner
-
+import visualizer
 
 def main():
     """
@@ -27,7 +27,7 @@ def main():
     """
     # Load the configuration with schedule
     config = production_system_data.ProductionSystemData.read(
-        "examples/modelling_and_simulation/simulation_example_data/schedule_example.json"
+        "/Users/jannick/SynologyDrive/Uni/Bachelorarbeit_Coding/prodsys_Scheduling_BA_Jannick/examples/modelling_and_simulation/simulation_example_data/optimized_schedule_ps.json"
     )
     
     print("Configuration loaded successfully!")
@@ -73,6 +73,14 @@ def main():
         simulation_time = 2000
     
     sim_runner.run(simulation_time)
+
+    # Visualize Input Schedule
+    input_events = config.schedule
+    visualizer.plot_schedule_machine_assignment(input_events, title="Input")
+
+    # Visualize Output Schedule
+    output_events = sim_runner.get_event_data_of_simulation()
+    visualizer.plot_schedule_machine_assignment(output_events, title="Output")
     
     # Get performance results
     performance = sim_runner.get_performance_data()
